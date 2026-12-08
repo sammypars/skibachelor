@@ -14,6 +14,8 @@ const SWATCHES = {
   helmet: ['#f4f6f8', '#131416', '#ffc20e', '#e6194b', '#1d5fa8', '#2fbf71', '#8a8f96', '#ff7eb6'],
   boot: ['#2a2e34', '#f0f2f4', '#8a8f96', '#1d5fa8', '#e6194b', '#ffc20e'],
   gaiter: ['#131416', '#f3f4f2', '#8a8f96', '#6b7f3a', '#e6194b', '#1d5fa8', '#ff7eb6'],
+  skin: ['#f3cfb3', '#e0ac8a', '#c68863', '#a0663f', '#7a4a2c', '#4f3020'],
+  hairColor: ['#1a1410', '#3b2a1e', '#6b4a2b', '#a8743f', '#d8b878', '#b0442a', '#c9c9c9'],
   skiColor: ['#ffc20e', '#ff5a1f', '#e6194b', '#19b6c9', '#2fbf71', '#f3f4f2', '#7b2ff7'],
 };
 const CHOICES = {
@@ -22,6 +24,9 @@ const CHOICES = {
   pantsDesign: [['solid', 'Solid'], ['cargo', 'Cargo'], ['camo', 'Camo'], ['check', 'Flannel'], ['stripes', 'Stripes']],
   hood: [['down', 'Down'], ['up', 'Up over the helmet']],
   pack: [['none', 'None'], ['pack', 'Backpack']],
+  mask: [['down', 'Round the neck'], ['up', 'Over the nose']],
+  face: [['clean', 'Clean'], ['stubble', 'Stubble'], ['beard', 'Beard']],
+  hair: [['short', 'Short'], ['flow', 'Flow']],
   lens: [['sunset', 'Sunset'], ['ice', 'Ice'], ['gold', 'Gold'], ['smoke', 'Smoke'], ['emerald', 'Emerald']],
   skiDesign: [['chevron', 'Chevron'], ['stripe', 'Racing stripe'], ['flames', 'Flames'], ['checker', 'Checker'], ['wood', 'Woodgrain']],
 };
@@ -110,6 +115,10 @@ export function createRiderPanel({ onOpen, onClose } = {}) {
     return row;
   }
   const rows = [
+    colorRow('skin', 'Skin'),
+    chipRow('face', 'Face'),
+    chipRow('hair', 'Hair'),
+    colorRow('hairColor', 'Hair colour'),
     chipRow('fit', 'Fit'),
     colorRow('jacket', 'Jacket'),
     chipRow('jacketDesign', 'Jacket design'),
@@ -119,7 +128,8 @@ export function createRiderPanel({ onOpen, onClose } = {}) {
     colorRow('helmet', 'Helmet'),
     chipRow('hood', 'Hood'),
     chipRow('pack', 'Pack'),
-    colorRow('gaiter', 'Face mask'),
+    chipRow('mask', 'Face mask'),
+    colorRow('gaiter', 'Mask colour'),
     chipRow('lens', 'Goggle lens'),
     colorRow('boot', 'Boots'),
     chipRow('skiDesign', 'Ski graphic'),
@@ -141,6 +151,11 @@ export function createRiderPanel({ onOpen, onClose } = {}) {
       hood: pick(CHOICES.hood)[0],
       pack: pick(CHOICES.pack)[0],
       gaiter: pick(SWATCHES.gaiter),
+      mask: pick(CHOICES.mask)[0],
+      skin: pick(SWATCHES.skin),
+      face: pick(CHOICES.face)[0],
+      hair: pick(CHOICES.hair)[0],
+      hairColor: pick(SWATCHES.hairColor),
       boot: pick(SWATCHES.boot),
       lens: pick(CHOICES.lens)[0],
       skiDesign: pick(CHOICES.skiDesign)[0],

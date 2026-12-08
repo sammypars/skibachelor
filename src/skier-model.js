@@ -9,6 +9,7 @@
 //   air     the hips stay put at the centre of mass and the feet come up
 
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { LOOK_DEFAULT } from './settings.js';
 
 const ANKLE_Y = 0.13;
@@ -385,36 +386,261 @@ const FITS = {
 // with each vertex's weight toward bone b from w(x, y, z) (0 = all a).
 // Turned into a SkinnedMesh once the whole rig exists (bindSkins).
 function skin(list, geo, mat, a, b, w) {
-  list.push({ geo, mat, a, b, w });
+  list.push({ geo, mat, frame: a, bones: [a, b], w: (x, y, z) => { const k = THREE.MathUtils.clamp(w(x, y, z), 0, 1); return [1 - k, k]; } });
+}
+// The same, across up to four bones: w(x, y, z) returns a weight per bone
+// (normalised here). Built in `frame`'s space at the rest pose.
+function skinN(list, geo, mat, frame, bones, w) {
+  list.push({ geo, mat, frame, bones, w });
 }
 function bindSkins(root, list) {
   root.updateMatrixWorld(true);
   const rootInv = new THREE.Matrix4().copy(root.matrixWorld).invert();
   const m = new THREE.Matrix4();
-  for (const { geo, mat, a, b, w } of list) {
+  for (const { geo, mat, frame, bones, w } of list) {
     const p = geo.attributes.position;
     const idx = new Uint16Array(p.count * 4);
     const wt = new Float32Array(p.count * 4);
     for (let i = 0; i < p.count; i++) {
-      const k = THREE.MathUtils.clamp(w(p.getX(i), p.getY(i), p.getZ(i)), 0, 1);
-      idx[i * 4] = 0;
-      idx[i * 4 + 1] = 1;
-      wt[i * 4] = 1 - k;
-      wt[i * 4 + 1] = k;
+      const ws = w(p.getX(i), p.getY(i), p.getZ(i));
+      let sum = 0;
+      for (let j = 0; j < bones.length; j++) sum += Math.max(0, ws[j] || 0);
+      for (let j = 0; j < bones.length; j++) {
+        idx[i * 4 + j] = j;
+        wt[i * 4 + j] = sum > 0 ? Math.max(0, ws[j] || 0) / sum : j === 0 ? 1 : 0;
+      }
     }
     geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(idx, 4));
     geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(wt, 4));
     // Into the root's frame at the rest pose.
-    geo.applyMatrix4(m.multiplyMatrices(rootInv, a.matrixWorld));
+    geo.applyMatrix4(m.multiplyMatrices(rootInv, frame.matrixWorld));
     const sm = new THREE.SkinnedMesh(geo, mat);
     sm.castShadow = true;
     sm.frustumCulled = false;
     root.add(sm);
     sm.updateMatrixWorld(true);
-    sm.bind(new THREE.Skeleton([a, b]));
+    sm.bind(new THREE.Skeleton(bones));
   }
 }
 const smoothstep = THREE.MathUtils.smoothstep;
+const gauss = (d, w) => Math.exp(-(d / w) * (d / w));
+
+// --- The face. A sphere pushed into a head: narrower jaw, a chin, cheek
+// bones, a nose running down from under the goggles, and lips. Head frame:
+// y up from the base of the skull, +z forward. Only the lower face shows
+// below the goggles, so that's where the detail goes.
+const HEAD_C = new THREE.Vector3(0, 0.1, 0.012);
+function headPoint(ux, uy, uz, beard = 0, out = new THREE.Vector3()) {
+  let x = ux * 0.088;
+  let y = uy * 0.11;
+  let z = uz * 0.1;
+  // Jaw narrows toward the chin; the back of the skull tucks into the neck.
+  x *= 1 - 0.24 * smoothstep(-uy, 0.15, 0.95);
+  if (uz < 0) z *= 1 - 0.28 * smoothstep(-uy, 0.2, 1);
+  // The face is flatter than a ball across the front.
+  if (uz > 0) z *= 1 - 0.1 * smoothstep(uz, 0.6, 1) * smoothstep(uy, -0.7, -0.1);
+  const Y = HEAD_C.y + y;
+  const ax = Math.abs(x);
+  const front = smoothstep(uz, 0.35, 0.85);
+  let dz = 0;
+  // Nose: a ridge from the bridge (under the lens) down to a rounded tip,
+  // with the nostril wings either side of it.
+  const ridge = Y > 0.08 ? 1 - smoothstep(Y, 0.08, 0.15) : smoothstep(Y, 0.062, 0.08);
+  dz += 0.027 * ridge * gauss(x, 0.0085 + 0.007 * (1 - smoothstep(Y, 0.07, 0.12)));
+  dz += 0.009 * gauss(ax - 0.014, 0.007) * gauss(Y - 0.071, 0.0075);
+  // Mouth: upper and lower lip, the line between them, and the muzzle
+  // standing a little proud of the cheeks.
+  const mw = Math.exp(-Math.pow(x / 0.024, 4));
+  dz += mw * (0.0055 * gauss(Y - 0.05, 0.0065) + 0.0065 * gauss(Y - 0.037, 0.0068) - 0.0045 * gauss(Y - 0.0442, 0.0017));
+  dz += 0.008 * gauss(Y - 0.048, 0.022) * gauss(x, 0.034);
+  // Chin.
+  dz += 0.011 * gauss(Y - 0.012, 0.014) * gauss(x, 0.024);
+  let dr = 0.008 * gauss(ax - 0.052, 0.018) * gauss(Y - 0.095, 0.017); // cheekbones
+  // Jaw angle under the ears.
+  dr += 0.006 * gauss(ax - 0.07, 0.02) * gauss(Y - 0.02, 0.02) * smoothstep(uz, -0.6, 0.2);
+  // A beard sits proud of the jaw and chin, clear of the lips.
+  if (beard) dr += 0.0075 * beard * beardMask(x, Y, uz);
+  z += dz * front;
+  return out.set(x + ux * dr, y + uy * dr, z + uz * dr).add(HEAD_C);
+}
+// Where facial hair grows: jaw, chin and upper lip, not the lips or cheeks.
+function beardMask(x, Y, uz) {
+  const lips = Math.exp(-Math.pow(x / 0.026, 4)) * gauss(Y - 0.043, 0.012);
+  const jaw = (1 - smoothstep(Y, 0.05, 0.095)) * smoothstep(uz, -0.55, 0.0);
+  const lip = gauss(Y - 0.058, 0.006) * gauss(x, 0.025);
+  return Math.min(1, Math.max(0, jaw * (1 - smoothstep(Math.abs(x), 0.03, 0.05) * smoothstep(Y, 0.05, 0.08)) + lip) * (1 - lips));
+}
+function headGeometry({ face = 'stubble', hairColor = '#3b2a1e', hair = 'short' } = {}) {
+  // Crowd figures are a few pixels tall: a coarse head shows the same.
+  const g = LOD < 0.5 ? new THREE.SphereGeometry(1, 10, 8) : new THREE.SphereGeometry(1, lod(72, 10), lod(54, 8));
+  const p = g.attributes.position;
+  const col = new Float32Array(p.count * 3);
+  const beard = face === 'beard' ? 1 : 0;
+  const hc = new THREE.Color(hairColor);
+  const c = new THREE.Color();
+  const v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) {
+    const ux = p.getX(i);
+    const uy = p.getY(i);
+    const uz = p.getZ(i);
+    headPoint(ux, uy, uz, beard, v);
+    p.setXYZ(i, v.x, v.y, v.z);
+    const x = v.x;
+    const Y = v.y;
+    // Colour on top of the skin tone: rosy cold cheeks and nose tip, lips,
+    // the mouth line, then hair (stubble, beard, the hairline at the nape).
+    c.setRGB(1, 1, 1);
+    const cheek = gauss(Math.abs(x) - 0.048, 0.02) * gauss(Y - 0.075, 0.02) * smoothstep(uz, 0.2, 0.7);
+    const tip = gauss(x, 0.012) * gauss(Y - 0.08, 0.01) * smoothstep(uz, 0.5, 0.9);
+    c.lerp(new THREE.Color(1, 0.78, 0.74), Math.min(1, 0.55 * cheek + 0.5 * tip));
+    const lips = Math.exp(-Math.pow(x / 0.023, 4)) * (gauss(Y - 0.05, 0.0055) + gauss(Y - 0.037, 0.006)) * smoothstep(uz, 0.5, 0.9);
+    c.lerp(new THREE.Color(0.8, 0.52, 0.5), Math.min(1, lips));
+    c.lerp(new THREE.Color(0.32, 0.18, 0.17), gauss(Y - 0.0442, 0.0016) * Math.exp(-Math.pow(x / 0.022, 4)) * smoothstep(uz, 0.5, 0.9));
+    const bm = beardMask(x, Y, uz);
+    if (face === 'stubble') c.lerp(hc.clone().lerp(new THREE.Color(0.45, 0.4, 0.38), 0.35), 0.42 * bm);
+    if (face === 'beard') c.lerp(hc, Math.min(1, 1.4 * bm));
+    // Hair at the back and sides under the helmet, down to the nape.
+    const nape = smoothstep(Y, 0.02, 0.06) * smoothstep(-uz, -0.35, 0.1);
+    if (hair !== 'none') c.lerp(hc, nape);
+    col.set([c.r, c.g, c.b], i * 3);
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.computeVertexNormals();
+  return g;
+}
+// Locks of hair flicking out from under the back and sides of the helmet.
+function hairFlow() {
+  // One swept mass round the back of the head from ear to ear: tucked under
+  // the helmet rim, falling to the collar and flicking out, with strand
+  // grooves and a ragged hem of locks.
+  const prof = [];
+  for (let k = 0; k <= 8; k++) {
+    const t = k / 8;
+    prof.push(new THREE.Vector2(0.093 + 0.022 * t * t, 0.105 - 0.075 * t));
+  }
+  const g = new THREE.LatheGeometry(prof, lod(56, 10), Math.PI - 1.95, 3.9);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i);
+    const y = p.getY(i);
+    const z = p.getZ(i);
+    const t = (0.105 - y) / 0.075;
+    const phi = Math.atan2(x, z);
+    const locks = 0.5 + 0.3 * Math.sin(phi * 11) + 0.2 * Math.sin(phi * 23 + 1.3);
+    const side = 1 - 0.55 * smoothstep(Math.abs(Math.abs(phi) - Math.PI), 1.2, 1.95); // shorter by the ears
+    const drop = 0.028 * locks * side * t * t;
+    const groove = 1 + 0.05 * Math.sin(phi * 47) * t + 0.35 * t * t * locks * side * 0.3;
+    p.setXYZ(i, x * groove, y - drop, z * groove);
+  }
+  g.translate(0, 0, 0.004);
+  g.computeVertexNormals();
+  return g;
+}
+
+// --- Fabric weave as a normal map: soft crinkles at two scales, so lit
+// cloth breaks up the way real shell fabric does. Shared by every rider.
+const NORMALS = {};
+function fabricNormal(kind = 'shell') {
+  if (NORMALS[kind]) return NORMALS[kind];
+  const N = 256;
+  const h = new Float32Array(N * N);
+  let seed = kind === 'shell' ? 7 : 19;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  // Tileable value noise from a few random sine waves per octave.
+  const waves = [];
+  for (let o = 0; o < 4; o++) {
+    for (let k = 0; k < 5; k++) {
+      waves.push({ fx: Math.round((1 + rnd() * 3) * 2 ** o), fy: Math.round((1 + rnd() * 3) * 2 ** o) * (kind === 'shell' ? 1 : 2), ph: rnd() * 6.28, amp: 1 / 2 ** (o * 0.8) });
+    }
+  }
+  for (let j = 0; j < N; j++) {
+    for (let i = 0; i < N; i++) {
+      const u = (i / N) * 2 * Math.PI;
+      const v = (j / N) * 2 * Math.PI;
+      let s = 0;
+      for (const w of waves) s += w.amp * Math.sin(w.fx * u + w.fy * v + w.ph);
+      // Twill on the pants: a fine diagonal rib.
+      if (kind === 'twill') s += 0.18 * Math.sin((i + j) * 0.9);
+      else s += 0.08 * (Math.sin(i * 1.6) + Math.sin(j * 1.6)); // ripstop grid
+      h[j * N + i] = s;
+    }
+  }
+  const tex = canvasTex(N, N, (g) => {
+    const img = g.createImageData(N, N);
+    for (let j = 0; j < N; j++) {
+      for (let i = 0; i < N; i++) {
+        const dx = h[j * N + ((i + 1) % N)] - h[j * N + ((i + N - 1) % N)];
+        const dy = h[((j + 1) % N) * N + i] - h[((j + N - 1) % N) * N + i];
+        const n = new THREE.Vector3(-dx * 0.35, -dy * 0.35, 1).normalize();
+        const o = (j * N + i) * 4;
+        img.data[o] = (n.x * 0.5 + 0.5) * 255;
+        img.data[o + 1] = (n.y * 0.5 + 0.5) * 255;
+        img.data[o + 2] = (n.z * 0.5 + 0.5) * 255;
+        img.data[o + 3] = 255;
+      }
+    }
+    g.putImageData(img, 0, 0);
+  }, false);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  NORMALS[kind] = tex;
+  return tex;
+}
+
+// --- Boot lower shell: the side profile of a freeride boot (low toe box,
+// instep rising to a high heel cup) extruded with soft edges, then narrowed
+// at the toe. Foot frame: +z forward, y up from the ski.
+function bootShellGeometry() {
+  if (LOD < 0.5) return new THREE.BoxGeometry(0.11, 0.15, 0.31).translate(0, 0.12, 0.03);
+  const s = new THREE.Shape();
+  s.moveTo(-0.118, 0.045);
+  s.lineTo(0.15, 0.045);
+  s.quadraticCurveTo(0.19, 0.047, 0.188, 0.075);
+  s.quadraticCurveTo(0.183, 0.104, 0.14, 0.112);
+  s.quadraticCurveTo(0.085, 0.122, 0.05, 0.16);
+  s.lineTo(0.03, 0.2);
+  s.lineTo(-0.06, 0.215);
+  s.quadraticCurveTo(-0.118, 0.21, -0.124, 0.16);
+  s.quadraticCurveTo(-0.13, 0.08, -0.118, 0.045);
+  const depth = 0.082;
+  const g = new THREE.ExtrudeGeometry(s, { depth, bevelEnabled: true, bevelThickness: 0.014, bevelSize: 0.012, bevelSegments: lod(4, 1), curveSegments: lod(10, 3) });
+  g.rotateY(-Math.PI / 2).translate(depth / 2, 0, 0);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const z = p.getZ(i);
+    const k = 1 - 0.3 * smoothstep(z, 0.06, 0.2) - 0.08 * smoothstep(-z, 0.06, 0.13);
+    p.setX(i, p.getX(i) * k);
+  }
+  g.computeVertexNormals();
+  return g;
+}
+
+// --- A gloved fist round the pole grip, in the grip's frame (the pole runs
+// down -y). Four padded fingers wrap the grip, stacked index to little
+// finger, the back of the hand faces out (+x for side 1), and the thumb
+// folds over the front.
+function fistGeometry(side) {
+  if (LOD < 0.5) return new THREE.BoxGeometry(0.07, 0.1, 0.07).translate(0.012 * side, 0.016, 0);
+  const parts = [];
+  const fingers = [[0.05, 0.0128], [0.027, 0.0128], [0.004, 0.0122], [-0.018, 0.011]];
+  for (const [y, t] of fingers) {
+    const R = 0.019 + t;
+    parts.push(torus(R, t, 8, 18, Math.PI * 1.65).rotateZ(Math.PI * 0.18).rotateX(Math.PI / 2).translate(0, y, 0));
+  }
+  // Back of the hand, with a padded knuckle guard.
+  parts.push(softBox(0.03, 0.092, 0.07, 0.013, 2).translate(0.03, 0.016, -0.002));
+  parts.push(softBox(0.016, 0.084, 0.05, 0.007, 1).translate(0.046, 0.018, 0.006));
+  // Thumb over the front of the grip.
+  parts.push(new THREE.CapsuleGeometry(0.0125, 0.034, lod(4, 2), lod(10, 5)).rotateZ(1.25).rotateY(-0.5).translate(0.004, 0.066, 0.022));
+  const g = mergeGeometries(parts.map((q) => q.toNonIndexed()));
+  if (side < 0) {
+    // Mirrored for the left hand, with the triangles turned back the right way out.
+    g.scale(-1, 1, 1);
+    const q = g.attributes.position.array;
+    for (let i = 0; i < q.length; i += 9) for (let k = 0; k < 3; k++) [q[i + 3 + k], q[i + 6 + k]] = [q[i + 6 + k], q[i + 3 + k]];
+  }
+  g.computeVertexNormals();
+  return g;
+}
 
 export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) {
   LOD = detail;
@@ -431,14 +657,16 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
       sheen: 0.6,
       sheenRoughness: 0.5,
       sheenColor: new THREE.Color(0xffffff),
+      normalMap: fabricNormal('shell'),
+      normalScale: new THREE.Vector2(0.55, 0.55),
       side: THREE.DoubleSide,
       ...env,
     }),
-    sleeve: new THREE.MeshPhysicalMaterial({ map: canvasTex(256, 256, (g, w, h) => paintDesign(g, w, h, L.jacketDesign === 'panels' || L.jacketDesign === 'colorblock' || L.jacketDesign === 'stripes' ? 'solid' : L.jacketDesign, hex(jacket), hex(trim))), roughness: 0.62, sheen: 0.6, sheenRoughness: 0.5, sheenColor: new THREE.Color(0xffffff), side: THREE.DoubleSide, ...env }),
+    sleeve: new THREE.MeshPhysicalMaterial({ map: canvasTex(256, 256, (g, w, h) => paintDesign(g, w, h, L.jacketDesign === 'panels' || L.jacketDesign === 'colorblock' || L.jacketDesign === 'stripes' ? 'solid' : L.jacketDesign, hex(jacket), hex(trim))), roughness: 0.62, sheen: 0.6, sheenRoughness: 0.5, sheenColor: new THREE.Color(0xffffff), normalMap: fabricNormal('shell'), normalScale: new THREE.Vector2(0.55, 0.55), side: THREE.DoubleSide, ...env }),
     trim: new THREE.MeshStandardMaterial({ color: trim, roughness: 0.7 }),
     // Knit face mask / neck gaiter: matte, slightly fuzzy.
     gaiter: new THREE.MeshPhysicalMaterial({ color: L.gaiter || trim, roughness: 0.95, sheen: 1, sheenRoughness: 0.8, sheenColor: new THREE.Color(0x3a3d42) }),
-    pants: new THREE.MeshPhysicalMaterial({ map: pantsTexture(L.pantsDesign, pants, trim), roughness: 0.85, sheen: 0.4, sheenRoughness: 0.6, sheenColor: new THREE.Color(0x8899aa), side: THREE.DoubleSide }),
+    pants: new THREE.MeshPhysicalMaterial({ map: pantsTexture(L.pantsDesign, pants, trim), roughness: 0.85, sheen: 0.4, sheenRoughness: 0.6, sheenColor: new THREE.Color(0x8899aa), normalMap: fabricNormal('twill'), normalScale: new THREE.Vector2(0.6, 0.6), side: THREE.DoubleSide }),
     bootShell: new THREE.MeshStandardMaterial({ color: L.boot, roughness: 0.32, metalness: 0.05, ...env }),
     bootDark: new THREE.MeshStandardMaterial({ color: 0x1c1f23, roughness: 0.45 }),
     buckle: new THREE.MeshStandardMaterial({ color: 0xc0c6cc, roughness: 0.25, metalness: 0.9, ...env }),
@@ -451,9 +679,13 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     lens: new THREE.MeshStandardMaterial({ map: lensTexture(L.lens), roughness: 0.08, metalness: 0.55, emissive: (LENSES[L.lens] || LENSES.sunset)[3], side: THREE.DoubleSide, ...(envMap ? { envMap, envMapIntensity: 1.2 } : {}) }),
     frame: new THREE.MeshStandardMaterial({ color: 0x111214, roughness: 0.5, side: THREE.DoubleSide }),
     strap: new THREE.MeshStandardMaterial({ color: jacket, roughness: 0.7, side: THREE.DoubleSide }),
-    glove: new THREE.MeshStandardMaterial({ color: 0x17191c, roughness: 0.75 }),
+    glove: new THREE.MeshPhysicalMaterial({ color: 0x17191c, roughness: 0.68, sheen: 0.5, sheenRoughness: 0.5, sheenColor: new THREE.Color(0x56606c), normalMap: fabricNormal('twill'), normalScale: new THREE.Vector2(0.5, 0.5) }),
+    gloveCuff: new THREE.MeshStandardMaterial({ color: 0x232629, roughness: 0.55 }),
     pole: new THREE.MeshStandardMaterial({ color: 0xc9d1d9, roughness: 0.25, metalness: 0.85, ...env }),
-    skin: new THREE.MeshStandardMaterial({ color: 0xd9a888, roughness: 0.7 }),
+    // Skin: the tone times per-vertex colour (lips, cold cheeks, stubble),
+    // with a warm sheen standing in for light under the skin.
+    skin: new THREE.MeshPhysicalMaterial({ color: L.skin, vertexColors: true, roughness: 0.52, sheen: 0.35, sheenRoughness: 0.55, sheenColor: new THREE.Color(0xff7a5c), clearcoat: 0.08, clearcoatRoughness: 0.6 }),
+    hair: new THREE.MeshPhysicalMaterial({ color: L.hairColor, roughness: 0.75, side: THREE.DoubleSide, sheen: 0.8, sheenRoughness: 0.35, sheenColor: new THREE.Color(L.hairColor).lerp(new THREE.Color(0xffffff), 0.35) }),
   };
 
   const root = new THREE.Group(); // feet on the snow
@@ -465,6 +697,9 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
   const skiGeo = skiGeometry();
   const skiMats = [M.skiEdge, M.skiEdge, M.skiTop, M.skiBase, M.skiEdge, M.skiEdge];
   const legs = [];
+  // The hips come first so the pant legs can be skinned to them: bound with
+  // the legs hanging straight down and the hips right on top of them.
+  const hips = joint(root, 0, ANKLE_Y + SHIN + THIGH, 0);
   // Pants stack over the boot: the baggier the fit, the lower the hem sits.
   const hemY = pf > 1.3 ? -0.075 : pf > 1.1 ? -0.055 : pf > 0.95 ? -0.03 : 0.03;
   for (const side of [-1, 1]) {
@@ -478,7 +713,7 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     for (const s of [-1, 1]) mesh(new THREE.BoxGeometry(0.008, 0.008, 0.12), M.binding, ski, s * 0.05, 0.03, -0.13);
     // Boot: a dark rubber sole with toe and heel lugs under a rounded shell.
     mesh(softBox(0.108, 0.035, 0.315, 0.01, 2), M.bootDark, foot, 0, 0.055, 0.03);
-    mesh(softBox(0.114, 0.1, 0.3, 0.04, 3).translate(0, 0, 0), M.bootShell, foot, 0, 0.1, 0.035);
+    mesh(bootShellGeometry(), M.bootShell, foot, 0, 0, 0.035);
     mesh(softBox(0.06, 0.03, 0.06, 0.012, 2), M.bootDark, foot, 0, 0.06, 0.185); // toe lug
     // Instep buckles across the top of the foot.
     for (const z of [0.07, 0.13]) mesh(softBox(0.1, 0.012, 0.022, 0.005, 1), M.buckle, foot, 0, 0.148, z);
@@ -489,13 +724,18 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     mesh(softBox(0.07, 0.22, 0.03, 0.012, 2), M.bootDark, ankle, 0, 0.07, 0.085);
     for (const y of [0.0, 0.09]) mesh(softBox(0.06, 0.014, 0.022, 0.005, 1), M.buckle, ankle, side * 0.03, y, 0.08);
     mesh(cyl(0.083, 0.083, 0.035, 18, 1, true).scale(1, 1, 1.18), M.bindingHi, ankle, 0, 0.17, -0.005); // power strap
+    // Hinge rivets where the cuff pivots on the shell, and the spoiler up the back.
+    for (const s of [-1, 1]) mesh(cyl(0.014, 0.014, 0.008, 10).rotateZ(Math.PI / 2), M.buckle, ankle, s * 0.074, 0.0, -0.01);
+    mesh(softBox(0.08, 0.14, 0.02, 0.008, 1), M.bootDark, ankle, 0, 0.1, -0.098);
 
     const knee = joint(ankle, 0, SHIN, 0);
     // One pant leg from the stacked hem over the boot to the seat, skinned
-    // to the shin and thigh so it bends smoothly at the knee. Loose at the
-    // hem, a little roomier over the knee, filling out up the thigh.
+    // to the shin, thigh and hips: it bends smoothly at the knee, and the
+    // top stays sewn to the seat when the knee comes up to the chest.
+    // Loose at the hem, roomier over the knee, filling out up the thigh.
     const tp = Math.sqrt(pf);
-    skin(
+    const top = SHIN + THIGH;
+    skinN(
       skins,
       garment(
         [
@@ -507,16 +747,19 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
       ),
       M.pants,
       ankle,
-      knee,
-      (x, y) => smoothstep(y, SHIN - 0.09, SHIN + 0.09),
+      [ankle, knee, hips],
+      (x, y) => {
+        const k = smoothstep(y, SHIN - 0.09, SHIN + 0.09);
+        const h = 0.9 * smoothstep(y, top - 0.17, top + 0.06);
+        return [1 - k, k * (1 - h), k * h];
+      },
     );
     // A pad of fabric over the kneecap keeps the knee round when it bends hard.
-    mesh(sphere(0.088 * pf, 16, 12).scale(1, 0.9, 0.9), M.pants, knee, 0, 0.0, 0.03 * pf);
+    if (LOD >= 0.5) mesh(sphere(0.088 * pf, 16, 12).scale(1, 0.9, 0.9), M.pants, knee, 0, 0.0, 0.03 * pf);
     legs.push({ foot, ski, ankle, knee, side });
   }
 
   // --- Torso from the hips, with the head and arms.
-  const hips = joint(root, 0, HIP_AIR, 0);
   // Seat of the pants, a little wider than deep.
   const sp = Math.sqrt(pf);
   mesh(garment([[0.0, -0.13], [0.12 * sp, -0.115], [0.16 * sp, -0.05], [0.162 * sp, 0.03], [0.14 * sp, 0.1], [0.0, 0.12]], { sx: 1.1, sz: 0.8, rings: 16 }), M.pants, hips);
@@ -539,8 +782,17 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     spine,
     (x, y) => smoothstep(y, -0.06, 0.2),
   );
-  // Funnel collar zipped to the chin.
-  mesh(garment([[0.1, -0.02], [0.098, 0.05], [0.104, 0.11], [0.108, 0.12]], { sz: 1.02, rings: 8, segs: 20 }), M.sleeve, spine, 0, TORSO - 0.01, 0.01);
+  // Funnel collar: zipped right up under a pulled-up mask, folded down to
+  // the chin when the mask is round the neck so the face shows.
+  const maskUp = L.mask === 'up';
+  mesh(
+    garment(maskUp ? [[0.1, -0.02], [0.098, 0.05], [0.104, 0.11], [0.108, 0.12]] : [[0.1, -0.02], [0.099, 0.02], [0.102, 0.04], [0.104, 0.048]], { sz: 1.02, rings: 8, segs: 20, wrinkle: 0.02, seed: 5 }),
+    M.sleeve,
+    spine,
+    0,
+    TORSO - 0.01,
+    0.01,
+  );
   // Hood down: bunched on the shoulders behind the collar.
   if (L.hood !== 'up') {
     mesh(torus(0.1, 0.045, 10, 18, Math.PI * 1.1).rotateX(Math.PI / 2 + 0.35).rotateY(Math.PI - 0.15 * Math.PI), M.sleeve, spine, 0, TORSO + 0.005, -0.04);
@@ -563,13 +815,40 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
   const neck = joint(spine, 0, TORSO + 0.03, 0.01);
   const head = new THREE.Group();
   neck.add(head);
-  mesh(sphere(0.1, 18, 14).scale(0.92, 1.1, 1.0), M.skin, head, 0, 0.1, 0.012);
-  // Face mask pulled up to the goggles.
-  mesh(garment([[0.098, -0.03], [0.1, 0.02], [0.104, 0.07], [0.095, 0.1], [0.07, 0.12]], { sz: 1.08, rings: 12, segs: 20, wrinkle: 0.03, seed: 4 }), M.gaiter, head, 0, 0, 0.012);
+  mesh(headGeometry({ face: L.face, hair: L.hair, hairColor: L.hairColor }), M.skin, head);
+  if (L.hair === 'flow') mesh(hairFlow(), M.hair, head);
+  if (maskUp) {
+    // Face mask pulled up over the nose to the goggles.
+    mesh(garment([[0.098, -0.03], [0.1, 0.02], [0.104, 0.07], [0.095, 0.1], [0.07, 0.12]], { sz: 1.08, rings: 12, segs: 20, wrinkle: 0.03, seed: 4 }), M.gaiter, head, 0, 0, 0.012);
+  } else {
+    // Neck gaiter pushed down: a bunched knit tube round the neck, above the collar.
+    mesh(garment([[0.074, -0.06], [0.082, -0.036], [0.08, -0.014], [0.071, 0.004], [0.058, 0.013]], { sz: 1.05, rings: 12, segs: 22, wrinkle: 0.09, seed: 4 }), M.gaiter, head, 0, 0, -0.004);
+  }
   // Helmet: low-profile shell dropping over the ears, with a small brim.
   mesh(sphere(0.138, 28, 16, 0, Math.PI * 2, 0, Math.PI * 0.56).scale(1.0, 0.94, 1.12), M.helmet, head, 0, 0.12, -0.008);
   for (const s of [-1, 1]) mesh(sphere(0.06, 14, 10).scale(0.42, 1, 1.05), M.helmet, head, s * 0.128, 0.09, -0.015);
   mesh(cyl(0.152, 0.155, 0.014, 28, 1, false, -0.85, 1.7).scale(1, 1, 1.12), M.helmet, head, 0, 0.185, -0.008);
+  // Vent slots across the crown, and the chin strap from ear to ear under the jaw.
+  if (LOD >= 0.5) {
+    for (const vx of [-0.05, 0, 0.05]) {
+      const vent = mesh(softBox(0.016, 0.01, 0.07, 0.004, 1), M.frame, head, vx, 0.2 + (vx ? -0.012 : 0), 0.0);
+      vent.rotation.set(-0.15, 0, -vx * 4);
+    }
+    const strapPts = [];
+    for (let i = 0; i <= 16; i++) {
+      const t = i / 16;
+      const a = -Math.PI / 2 + t * Math.PI; // side to side round the front
+      const ux = Math.sin(a) * 0.95;
+      const uy = -0.35 - 0.55 * Math.cos(a) ** 2;
+      const uz = 0.12 + 0.3 * Math.cos(a) ** 2;
+      const n = Math.hypot(ux, uy, uz);
+      const q = headPoint(ux / n, uy / n, uz / n, L.face === 'beard' ? 1 : 0);
+      strapPts.push(q.sub(HEAD_C).multiplyScalar(1.07).add(HEAD_C));
+    }
+    strapPts.unshift(new THREE.Vector3(-0.118, 0.07, -0.015));
+    strapPts.push(new THREE.Vector3(0.118, 0.07, -0.015));
+    mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(strapPts), lod(40, 8), 0.0045, 5), M.frame, head);
+  }
   // Big frameless spherical goggles, wider than the face, strap round the helmet.
   const gy = 0.125;
   mesh(sphereBand(0.148, Math.PI / 2 - 1.2, 2.4, Math.PI / 2 - 0.33, 0.66).scale(1.05, 1, 1.16), M.frame, head, 0, gy, 0.0);
@@ -597,7 +876,7 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     // One sleeve from the shoulder to a roomy cuff over the glove, skinned
     // to the upper arm and forearm so it bends at the elbow.
     const U = UPPER_ARM;
-    skin(
+    skinN(
       skins,
       garment(
         [
@@ -608,25 +887,36 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
       ),
       M.sleeve,
       shoulder,
-      elbow,
-      (x, y) => smoothstep(-y, U - 0.07, U + 0.07),
+      [shoulder, elbow, spine],
+      // The cap of the sleeve stays partly with the chest, so the armpit
+      // stretches like cloth when the arm swings up instead of opening.
+      (x, y) => {
+        const e = smoothstep(-y, U - 0.07, U + 0.07);
+        const s = 0.55 * smoothstep(y, -0.05, 0.06) * smoothstep(-x * side, -0.02, 0.06);
+        return [(1 - e) * (1 - s), e, (1 - e) * s];
+      },
     );
     // Elbow pad of fabric so a hard bend stays round.
-    mesh(sphere(0.064 * jf, 14, 10), M.sleeve, elbow);
+    if (LOD >= 0.5) mesh(sphere(0.064 * jf, 14, 10), M.sleeve, elbow);
     const hand = joint(elbow, 0, -FOREARM, 0);
-    // Mitt: gauntlet, a soft rounded mitt and a thumb.
-    mesh(cyl(0.06, 0.054, 0.08, 14), M.glove, hand, 0, 0.015, 0);
-    mesh(softBox(0.085, 0.12, 0.065, 0.03, 3), M.glove, hand, 0, -0.06, 0.008);
-    mesh(new THREE.CapsuleGeometry(0.018, 0.04, 4, 8).rotateZ(side * 0.5), M.glove, hand, -side * 0.04, -0.04, 0.03);
-    // Pole: grip in the hand, tapered shaft, basket near the tip.
+    // Glove: a padded gauntlet over the sleeve cuff, cinched at the wrist,
+    // and the fist itself closed round the pole grip (it turns with the
+    // grip, so the fingers always wrap the pole).
+    mesh(LOD < 0.5 ? cyl(0.064, 0.05, 0.1, 6) : garment([[0.05, -0.05], [0.054, -0.02], [0.06, 0.03], [0.064, 0.05]], { rings: 6, segs: 16, wrinkle: 0.04, seed: side + 20 }), M.glove, hand, 0, -0.005, 0);
+    if (LOD >= 0.5) mesh(torus(0.054, 0.006, 5, 16).rotateX(Math.PI / 2), M.gloveCuff, hand, 0, -0.03, 0);
+    const grip = new THREE.Group();
+    grip.position.set(0, -0.06, 0.01);
+    hand.add(grip);
+    mesh(fistGeometry(side), M.glove, grip);
+    // Pole: grip handle, strap loop, tapered shaft, basket near the tip.
     const pole = new THREE.Group();
-    pole.position.set(0, -0.06, 0.01);
-    hand.add(pole);
+    grip.add(pole);
     mesh(cyl(0.017, 0.02, 0.15, 10), M.trim, pole, 0, 0.02, 0);
+    mesh(torus(0.022, 0.004, 4, 12, Math.PI).rotateY(Math.PI / 2), M.trim, pole, 0, 0.1, 0);
     mesh(cyl(0.009, 0.006, 1.1, 8).translate(0, -0.55, 0), M.pole, pole);
     mesh(cyl(0.038, 0.038, 0.008, 12), M.trim, pole, 0, -1.0, 0);
     mesh(new THREE.ConeGeometry(0.006, 0.04, 6).rotateX(Math.PI), M.buckle, pole, 0, -1.12, 0);
-    arms.push({ shoulder, elbow, hand, pole, side });
+    arms.push({ shoulder, elbow, hand, grip, pole, side });
   }
   bindSkins(root, skins);
 
@@ -663,7 +953,7 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     A.hand.getWorldQuaternion(IK.qp);
     root.getWorldQuaternion(qRoot);
     IK.q.setFromUnitVectors(DOWN, dir.clone().normalize()).premultiply(qRoot);
-    A.pole.quaternion.copy(IK.qp.invert().multiply(IK.q));
+    A.grip.quaternion.copy(IK.qp.invert().multiply(IK.q));
   }
 
   // --- Pose. Inputs 0..1 unless noted.

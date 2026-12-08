@@ -110,7 +110,7 @@ function frame() {
   renderer.render(scene, camera);
 }
 frame();
-window.__lab = { figs, holders, setTurn: (t) => (turn = t) };
+window.__lab = { figs, holders, renderer, scene, camera, setTurn: (t) => (turn = t), render: () => { for (const h of holders) h.rotation.y = turn; renderer.render(scene, camera); } };
 </script>
 </body>
 </html>

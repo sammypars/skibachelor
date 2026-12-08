@@ -49,8 +49,10 @@ Crash and you slide, tumble and come to rest; three seconds later you get
 back up where you stopped, skis on, ready to go.
 
 The Rider panel (gear button, or **Rider & controls**) dresses your skier:
-fit, jacket and pants colours and fabrics, helmet, hood up or down, face
-mask, goggle lens, boots, a backpack and the ski graphic. To see the rider
+skin tone, clean-shaven / stubble / beard, short or flowing hair and its
+colour, fit, jacket and pants colours and fabrics, helmet, hood up or down,
+the face mask round the neck or pulled over the nose, goggle lens, boots, a
+backpack and the ski graphic. To see the rider
 in eight poses side by side while working on the model, run the dev server
 and open `tools/skier-lab.html`.
 

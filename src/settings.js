@@ -24,6 +24,11 @@ export const LOOK_DEFAULT = {
   helmet: '#f4f6f8',
   boot: '#2a2e34',
   gaiter: '#131416',
+  mask: 'down', // down (round the neck) | up (over the nose)
+  skin: '#e0ac8a',
+  face: 'stubble', // clean | stubble | beard
+  hair: 'short', // short | flow
+  hairColor: '#3b2a1e',
   hood: 'down', // down | up
   pack: 'none', // none | pack
   fit: 'regular', // slim | regular | baggy | xxl
