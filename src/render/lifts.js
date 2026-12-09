@@ -489,5 +489,5 @@ export function buildLifts(world) {
     return out.copy(ahead);
   }
 
-  return { group, lifts, update, seatAt, lookAt, chairAt };
+  return { group, lifts, towers: towerSpots, update, seatAt, lookAt, chairAt };
 }

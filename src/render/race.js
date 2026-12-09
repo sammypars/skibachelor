@@ -12,7 +12,11 @@ const POLE_H = 1.9;
 const PANEL_W = 0.75;
 const FENCE = RACE.fence; // meters either side of the centerline
 
+// Where every gate pole stands, collected while the course is built, so the
+// skier can clip them (a hook only: positions are unchanged).
+let poleSpots = [];
 function pole(x, y, z, h = POLE_H, r = 0.025) {
+  poleSpots.push({ x, z });
   return new THREE.CylinderGeometry(r, r, h, 6).translate(x, y + h / 2, z);
 }
 
@@ -58,6 +62,7 @@ function netTexture() {
 }
 
 export function buildRaceCourse(world) {
+  poleSpots = [];
   const run = world.runs.find((r) => r.name === RACE.run && r.length > 300) ||
     world.runs.filter((r) => r.name === RACE.run).sort((a, b) => b.length - a.length)[0];
   if (!run) return null;
@@ -219,7 +224,7 @@ export function buildRaceCourse(world) {
   return {
     group,
     course: {
-      run, s0, s1, gates: gs,
+      run, s0, s1, gates: gs, poles: poleSpots,
       lines: [
         { name: 'gs', gates: gs, lane: RACE.gs.lane, speed: 17, suit: 0xd7262e },
         { name: 'slalom', gates: sl, lane: RACE.slalom.lane, speed: 11.5, suit: 0x1f4fbf },

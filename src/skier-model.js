@@ -770,8 +770,11 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
   const shoulderW = (y) => 1 + 0.14 * THREE.MathUtils.smoothstep(y, 0.05, 0.42) - 0.12 * THREE.MathUtils.smoothstep(y, 0.47, 0.56);
   const depth = (y) => 0.74 + 0.12 * (1 - THREE.MathUtils.smoothstep(y, 0.0, 0.2));
   // Skinned to the hips and the spine: the hem hangs from the hips while
-  // the chest leans and twists with the spine, creasing at the waist.
-  skin(
+  // the chest leans and twists with the spine, creasing at the waist. The
+  // bottom of the jacket also hangs from a hem bone that swings with the
+  // airflow and with whatever throws the body about (secondary motion).
+  const hemBone = joint(hips, 0, -0.04, 0);
+  skinN(
     skins,
     garment(
       [[0.222 * jf, hem], [0.226 * jf, hem + 0.035], [0.214 * jf, hem + 0.09], [0.208 * jf, -0.04], [0.204 * jf, 0.1], [0.21 * jf, 0.24], [0.215 * jf, 0.36], [0.208 * jf, 0.45], [0.17 * jf, 0.515], [0.11, 0.55], [0.085, 0.56]],
@@ -779,8 +782,12 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     ).translate(0, 0.04, 0),
     M.jacket,
     hips,
-    spine,
-    (x, y) => smoothstep(y, -0.06, 0.2),
+    [hips, spine, hemBone],
+    (x, y) => {
+      const k = smoothstep(y, -0.06, 0.2);
+      const h = 1 - smoothstep(y, hem + 0.02, -0.07);
+      return [(1 - k) * (1 - h), k, (1 - k) * h];
+    },
   );
   // Funnel collar: zipped right up under a pulled-up mask, folded down to
   // the chin when the mask is round the neck so the face shows.
@@ -794,17 +801,25 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     0.01,
   );
   // Hood down: bunched on the shoulders behind the collar.
+  // It hinges at the collar and bounces a little (secondary motion).
+  const hoodSway = new THREE.Group();
+  hoodSway.position.set(0, TORSO + 0.005, -0.04);
+  spine.add(hoodSway);
   if (L.hood !== 'up') {
-    mesh(torus(0.1, 0.045, 10, 18, Math.PI * 1.1).rotateX(Math.PI / 2 + 0.35).rotateY(Math.PI - 0.15 * Math.PI), M.sleeve, spine, 0, TORSO + 0.005, -0.04);
-    mesh(sphere(0.1, 16, 10).scale(1.25, 0.55, 0.6), M.sleeve, spine, 0, TORSO - 0.03, -0.12);
+    mesh(torus(0.1, 0.045, 10, 18, Math.PI * 1.1).rotateX(Math.PI / 2 + 0.35).rotateY(Math.PI - 0.15 * Math.PI), M.sleeve, hoodSway, 0, 0, 0);
+    mesh(sphere(0.1, 16, 10).scale(1.25, 0.55, 0.6), M.sleeve, hoodSway, 0, -0.035, -0.08);
   }
   // Backpack: a slim park pack riding high on the back, with shoulder
   // straps over the jacket and a sternum strap.
+  const packSway = new THREE.Group();
   if (L.pack === 'pack') {
     const packM = new THREE.MeshPhysicalMaterial({ color: 0x23272c, roughness: 0.8, sheen: 0.5, sheenColor: new THREE.Color(0x667788) });
-    mesh(softBox(0.3, 0.42, 0.13, 0.05, 3), packM, spine, 0, 0.27, -0.215);
-    mesh(softBox(0.24, 0.16, 0.05, 0.02, 2), packM, spine, 0, 0.17, -0.29); // front pocket
-    mesh(new THREE.BoxGeometry(0.2, 0.012, 0.02), M.trim, spine, 0, 0.255, -0.316); // pocket zip
+    // The bag hangs from the top of the shoulder straps and shifts a little.
+    packSway.position.set(0, 0.46, -0.2);
+    spine.add(packSway);
+    mesh(softBox(0.3, 0.42, 0.13, 0.05, 3), packM, packSway, 0, 0.27 - 0.46, -0.015);
+    mesh(softBox(0.24, 0.16, 0.05, 0.02, 2), packM, packSway, 0, 0.17 - 0.46, -0.09); // front pocket
+    mesh(new THREE.BoxGeometry(0.2, 0.012, 0.02), M.trim, packSway, 0, 0.255 - 0.46, -0.116); // pocket zip
     for (const s of [-1, 1]) {
       // Over the shoulder and down the chest.
       mesh(torus(0.17, 0.016, 6, 14, Math.PI * 0.95).scale(0.6, 1, 1).rotateY(Math.PI / 2).rotateX(-0.15), packM, spine, s * 0.105, 0.33, -0.01);
@@ -971,7 +986,11 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
   //   wobble   arms flailing on a sketchy landing
   //   t        clock for the flail
   //   fallen   lying in the snow after a crash: legs long, arms flung out
+  //   flow     airspeed (m/s): the jacket hem and hood stream back
+  //   accX/Y/Z what the body feels (acceleration minus gravity, m/s^2) in
+  //            the rider's frame: loose kit hangs against it
   const p = {
+    flow: 0, accX: 0, accY: 9.81, accZ: 0,
     crouch: 0.25, tuck: 0, fold: 0, air: 0, grab: 0, grabType: 'mute', airArms: 0, seated: 0,
     lean: 0, twist: 0, look: 0, plantL: 0, plantR: 0, wobble: 0, t: 0, press: 0, fallen: 0, check: 0, checkSide: 1, wide: 0,
   };
@@ -989,9 +1008,47 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     return out.set(0, ANKLE_Y + Math.cos(s) * SHIN + Math.cos(a) * THIGH, Math.sin(s) * SHIN + Math.sin(a) * THIGH);
   }
 
+  // --- Secondary motion: each loose part is a damped spring toward the
+  // angle it would hang at, given the felt force and the airflow, with a
+  // flutter that grows with speed.
+  const SWAY = {
+    // fwd: how far it may swing forward (into the body) before it would clip.
+    hem: { gain: 1, flow: 0.012, max: 0.55, fwd: 0.14, k: 70, c: 9, flut: 0.05 },
+    hood: { gain: 0.5, flow: 0.007, max: 0.4, fwd: 0.15, k: 55, c: 6, flut: 0.03 },
+    pack: { gain: 0.3, flow: 0, max: 0.25, fwd: 0.1, k: 40, c: 7, flut: 0 },
+  };
+  const sway = { hem: { x: 0, z: 0, vx: 0, vz: 0 }, hood: { x: 0, z: 0, vx: 0, vz: 0 }, pack: { x: 0, z: 0, vx: 0, vz: 0 } };
+  let swayT = null;
+  function stepSway(seated) {
+    const dt = swayT === null ? 0 : THREE.MathUtils.clamp(p.t - swayT, 0, 0.05);
+    swayT = p.t;
+    const fy = Math.max(1, p.accY);
+    const felt = Math.min(1, Math.hypot(p.accX, p.accY, p.accZ) / 4); // weightless in the air: nothing to hang against
+    const still = seated || p.fallen > 0.5;
+    const tx0 = still ? 0 : Math.atan2(p.accZ, fy) * felt;
+    const tz0 = still ? 0 : Math.atan2(-p.accX, fy) * felt;
+    const fl = still ? 0 : p.flow;
+    for (const [name, c] of Object.entries(SWAY)) {
+      const s = sway[name];
+      const flut = c.flut * (fl / 20) ** 2 * Math.sin(p.t * (19 + 7 * c.gain) + c.k);
+      const tx = THREE.MathUtils.clamp(tx0 * c.gain + c.flow * fl + flut, -c.fwd, c.max);
+      const tz = THREE.MathUtils.clamp(tz0 * c.gain + flut * 0.6, -c.max, c.max);
+      if (dt > 0) {
+        s.vx += ((tx - s.x) * c.k - s.vx * c.c) * dt;
+        s.vz += ((tz - s.z) * c.k - s.vz * c.c) * dt;
+        s.x = THREE.MathUtils.clamp(s.x + s.vx * dt, -c.fwd * 1.2, c.max * 1.2); // overshoot, but never into the body
+        s.z += s.vz * dt;
+      }
+    }
+    hemBone.rotation.set(sway.hem.x, 0, sway.hem.z);
+    hoodSway.rotation.set(sway.hood.x * 0.6, 0, sway.hood.z);
+    packSway.rotation.set(sway.pack.x, 0, sway.pack.z);
+  }
+
   function pose(next) {
     Object.assign(p, next);
     const seated = p.seated > 0.5;
+    stepSway(seated);
     const crouch = Math.min(1, p.crouch + 0.6 * p.tuck);
     const grabbing = !seated && p.grab > 0;
     const gSide = grabHand(p.grabType);
@@ -1163,7 +1220,7 @@ export function createSkierModel({ look = {}, envMap = null, detail = 1 } = {}) 
     });
   }
   LOD = 1;
-  return { root, pose, params: p, setSkis, dispose, materials: M, rig: { arms, legs, spine, hips } };
+  return { root, pose, params: p, sway, setSkis, dispose, materials: M, rig: { arms, legs, spine, hips } };
 }
 
 // --- Crowd figures baked from the same model: pose it, then freeze every

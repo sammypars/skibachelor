@@ -40,38 +40,15 @@ import { createSnowSpray, createSkiTracks } from './ski-fx.js';
 import { createSkiAudio } from './ski-audio.js';
 import { HANGER } from './render/lifts.js';
 import { codeMap, getLook, onSettings } from './settings.js';
+import { PHYSICS, CAMERA } from './tuning.js';
+import { landingKeep, createObstacles } from './ski-physics.js';
+import { addRim } from './render/rim.js';
 
-const G = 9.81;
-const MASS = 80; // kg, rider and kit
-const RHO = 1.0; // air density at 2,000 m
-const CDA_STAND = 0.55; // drag area, m^2
-const CDA_TUCK = 0.25;
-const MU_SNOW = 0.045; // ski base on groomed snow
-const MU_RAIL = 0.07; // ski base on steel / UHMW
-const MU_LAT_HOLD = 0.75; // sideways grip with the skis held lightly on edge
-const MU_LAT_EDGE = 1.35; // ... fully edged and pressured
-const MU_SCRAPE = 0.72; // skis sideways in a hockey stop
-const MU_BUTTER = 0.12; // flat base pivoting on the snow
-const SIDECUT_R = 16; // ski sidecut radius (m)
-const EDGE_MAX = 1.05; // ~60 degrees of edge
-const EDGE_RATE = 3.2; // how fast the skis roll onto edge (1/s): tap for a gentle turn, hold to tighten
-const PIVOT_RATE = 2.3; // steering the skis round at low speed (rad/s)
-const BUTTER_RATE = 4.4;
-const COM = 0.9; // centre of mass above the feet (m)
-// Rotation in the air is angular momentum L = I * w, set at takeoff and
-// conserved: the body can only change how fast it turns by changing shape
-// (inertia I relative to standing). Tucked tight it turns faster, arms out
-// slower.
-const SPIN_POP = 4.6; // rad/s of spin a full wind-up throws (a flat pop gets you round about 270)
-const FLIP_POP = 7.2; // rad/s of flip a full pop throws
-const I_TUCK = 0.85; // knees up, arms in
-const I_SPOT = 0.95; // spotting is mostly opening up: it can't add much
-const I_GRAB = 0.85;
-const I_OPEN = 1.6; // arms and legs spread
-const ARM_TORQUE = 1.4; // rad/s^2: with no wind-up, arms can start a lazy turn
-const ARM_MAX = 1.1;
-const SUBSTEPS = 4;
-const LIFT_REACH = 28; // how close to a bottom terminal to board (m)
+const {
+  G, MASS, RHO, CDA_STAND, CDA_TUCK, MU_SNOW, MU_RAIL, MU_LAT_HOLD, MU_LAT_EDGE, MU_SCRAPE, MU_BUTTER,
+  SIDECUT_R, EDGE_MAX, EDGE_RATE, PIVOT_RATE, BUTTER_RATE, COM, SPIN_POP, FLIP_POP, I_TUCK, I_SPOT, I_GRAB,
+  I_OPEN, ARM_TORQUE, ARM_MAX, SUBSTEPS, LIFT_REACH,
+} = PHYSICS; // all in src/tuning.js
 
 const UP = new THREE.Vector3(0, 1, 0);
 const X_AXIS = new THREE.Vector3(1, 0, 0);
@@ -83,13 +60,16 @@ const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 const GRAB_NAMES = { mute: 'Mute', safety: 'Safety', japan: 'Japan', tail: 'Tail' };
 const grabList = (grabs) => grabs.map((g) => GRAB_NAMES[g]).join(' to ');
 
-export function createSki({ scene, camera, world, surfaceAt, treeNear, grindables = [], kickers = [], lifts, hud, envMap = null }) {
+export function createSki({ scene, camera, world, surfaceAt, treeNear, grindables = [], kickers = [], lifts, obstacles = {}, hud, envMap = null }) {
+  const solid = createObstacles(obstacles);
   const keys = new Set();
   const touch = new Set();
   const held = (...names) => names.some((n) => keys.has(n) || touch.has(n));
 
   // --- The rider, the spray, the tracks and the sound.
-  let model = createSkierModel({ look: getLook(), envMap });
+  // The rider gets a faint rim light so it reads against bright snow.
+  const rimmed = (m) => (Object.values(m.materials).forEach((mt) => addRim(mt)), m);
+  let model = rimmed(createSkierModel({ look: getLook(), envMap }));
   const pivot = new THREE.Group(); // rotates about the centre of mass
   model.root.position.y = -COM;
   pivot.add(model.root);
@@ -100,7 +80,7 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
     if (k === lookKey) return;
     lookKey = k;
     const old = model;
-    model = createSkierModel({ look: getLook(), envMap });
+    model = rimmed(createSkierModel({ look: getLook(), envMap }));
     model.root.position.y = -COM;
     pivot.remove(old.root);
     pivot.add(model.root);
@@ -175,6 +155,12 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
   let checkSide = 1;
   let landTilt = 0; // body pitch off the snow at touchdown (+ nose-heavy, - backseat), settling out
   let shake = 0;
+  let lastCrash = null; // why the last crash happened, for debugging
+  let popBufT = -9; // when Space was last let go in the air (clock, s)
+  let popBufCharge = 0;
+  const accel = new THREE.Vector3(); // smoothed acceleration, for the body's secondary motion
+  const velPrev = new THREE.Vector3();
+  const stats = { takeoffs: 0, shortAirs: 0, hits: 0 }; // counters for testing
   let trackBreak = true;
   let nearLift = null;
   let clock = 0;
@@ -333,6 +319,7 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
     wobble = airBlend = 0;
     landPivot = check = landTilt = 0;
     trackBreak = true;
+    popBufT = -9; // a pop let go before a crash or respawn doesn't carry over
   }
   function start(at, heading) {
     active = true;
@@ -554,7 +541,7 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
     if (loading && !held('pop')) {
       const charge = load;
       vel.addScaledVector(n, 2.0 + 2.2 * charge);
-      takeoff(charge);
+      takeoff(charge, yaw, true, true);
       return;
     }
     if (held('pop')) {
@@ -588,8 +575,9 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
     if (vn < 0) vel.addScaledVector(n2, -vn);
     gLoad = N / G;
 
-    // Trees.
-    if (speed > 3 && treeNear?.(pos.x, pos.z, 1.4)) crash('Tree!');
+    // Trees, towers, buildings, gates.
+    if (speed > 3 && treeNear?.(pos.x, pos.z, 1.4)) return crash('Tree!');
+    if (collide()) return;
 
     groundQuat(quat);
     safeTimer += dt;
@@ -632,7 +620,41 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
     return 6;
   }
 
-  function takeoff(charge, heading = yaw, tiltFromSnow = true) {
+  // Run into something solid? Straight into it fast, you go down; slower
+  // or glancing, you're pushed out along its face and keep the rest of the
+  // speed. Hinged gate poles just slap you and fold.
+  function collide() {
+    const h = solid.hit(pos.x, pos.y + 0.5, pos.z);
+    if (!h) return false;
+    const into = -(vel.x * h.nx + vel.z * h.nz); // speed toward the obstacle
+    pos.x += h.nx * h.depth;
+    pos.z += h.nz * h.depth;
+    pos.y = onGround ? surfaceAt(pos.x, pos.z) : pos.y;
+    if (h.soft) {
+      if (into > 0.5) {
+        stats.hits++;
+        vel.multiplyScalar(PHYSICS.GATE_SLOW);
+        shake = Math.max(shake, CAMERA.SHAKE_HIT * 0.3);
+        audio.thump(0.3);
+      }
+      return false;
+    }
+    if (into > 0) {
+      stats.hits++;
+      vel.x += h.nx * into;
+      vel.z += h.nz * into;
+      shake = Math.max(shake, Math.min(CAMERA.SHAKE_MAX, CAMERA.SHAKE_HIT * (0.3 + into / PHYSICS.CRASH_INTO)));
+      audio.thump(into / 8);
+      if (into > PHYSICS.CRASH_INTO) {
+        crash(h.name);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function takeoff(charge, heading = yaw, tiltFromSnow = true, popped = false) {
+    stats.takeoffs++;
     const switchTakeoff = onGround && vel.dot(f) < -0.3;
     onGround = false;
     loading = false;
@@ -662,6 +684,8 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
       spin: 0, flip: 0, grab: null, grabs: [], pending: null, pendT: 0, grabT: 0, t: 0, charge, heading, heading0: heading, pitch: 0,
       tilt: rampPitch, roll: lean, Ls, Lf, Is: 1, If: 1, tl: timeToLand(), tlAge: 0, switchTakeoff,
       butter: wasButter,
+      // Pop timing: a pop let go just after rolling off a lip still counts.
+      popped, popWas: held('pop'), popLoad: popped ? 0 : charge, n0: n.clone(),
     };
     spinVel = Ls;
     flipVel = Lf;
@@ -774,14 +798,40 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
       if (air.grabT > 0) air.grabT = Math.max(0, air.grabT - dt * 2);
     }
 
+    // Space in the air: let go within COYOTE of rolling off a lip and it's
+    // still a pop; let go later and it's remembered for the landing.
+    const popNow = held('pop');
+    if (popNow) air.popLoad = Math.min(1, air.popLoad + dt / 0.6);
+    if (air.popWas && !popNow) {
+      if (!air.popped && air.t < PHYSICS.COYOTE) {
+        vel.addScaledVector(air.n0, 2.0 + 2.2 * air.popLoad);
+        air.popped = true;
+        air.tl = timeToLand();
+      } else {
+        popBufT = clock;
+        popBufCharge = air.popLoad;
+      }
+      air.popLoad = 0;
+    }
+    air.popWas = popNow;
+
     // Onto a rail or box?
     if (vel.y < 1.5 && tryGrind()) return;
+    if (collide()) return;
 
     // Touchdown.
     const sf = surfaceAt(pos.x, pos.z);
     if (pos.y <= sf) {
       pos.y = sf;
+      const t = air.t;
       land();
+      if (t < 0.08) stats.shortAirs++; // (test counter: airs too short to see)
+      // Popped just before touchdown: pop straight off the landing.
+      if (onGround && crashed <= 0 && !grind && clock - popBufT < PHYSICS.POP_BUFFER) {
+        loading = true;
+        load = Math.max(0.15, popBufCharge);
+        popBufT = -9;
+      }
     }
   }
 
@@ -824,7 +874,7 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
 
     // Tiny hops over rollers: just keep riding.
     if (air.t < 0.25 && flipOff < 0.5) {
-      vel.copy(vt);
+      vel.copy(vt).multiplyScalar(landingKeep(impact, sp));
       onGround = true;
       yaw = air.heading;
       air = null;
@@ -862,14 +912,15 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
       wobble = Math.min(1, 0.5 + flipOff + off * 0.6);
     }
     if (zone === 'cased') vel.multiplyScalar(0.75);
-    if (impact > 8) vel.multiplyScalar(0.9);
+    // Speed into the snow drags on the speed along it (see landingKeep).
+    vel.multiplyScalar(landingKeep(impact, sp));
     onGround = true;
     lean = 0;
     edge = 0;
     yawRate = landPivot;
     // Knees soak it up; a puff of snow; the camera feels it.
     absorb = Math.min(1, hard / 8);
-    shake = Math.min(0.4, hard * 0.028);
+    shake = Math.min(CAMERA.SHAKE_MAX, hard * CAMERA.SHAKE_LAND);
     spray.emit(pos, tmp2.copy(vt).multiplyScalar(0.4), Math.round(8 + hard * 3), 3, 1.6);
     const name = trickName(air.spin, air.flip, air.grabs, { switchTakeoff: air.switchTakeoff, butter: air.butter });
     const airtime = air.t;
@@ -1114,6 +1165,7 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
   const nFall = new THREE.Vector3();
 
   function crash(why) {
+    lastCrash = why;
     const sp = vel.length();
     normalAt(pos.x, pos.z);
     vel.addScaledVector(n, -Math.min(0, vel.dot(n))); // the snow stops the fall into it
@@ -1280,7 +1332,7 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
     spray.update(dt);
     if (loose.length) stepLoose(dt);
     absorb *= Math.exp(-dt * 5);
-    shake *= Math.exp(-dt * 6);
+    shake *= Math.exp(-dt * CAMERA.SHAKE_DECAY);
     wobble *= Math.exp(-dt * 2.2);
     check *= Math.exp(-dt * (onGround ? 1.4 : 6));
     landTilt *= Math.exp(-dt * 3.5);
@@ -1325,7 +1377,36 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
     grabNow += ((grabbing ? 1 : 0) - grabNow) * Math.min(1, dt * 9);
     const travel = Math.atan2(vel.x, vel.z);
     const sw = onGround && Math.cos(travel - yaw) < 0;
-    const twist = onGround && speed > 1.5 ? THREE.MathUtils.clamp(wrap(travel + (sw ? Math.PI : 0) - yaw) * 0.9, -1.1, 1.1) : 0;
+    const skidTwist = onGround && speed > 1.5 ? wrap(travel + (sw ? Math.PI : 0) - yaw) * 0.9 : 0;
+    // Counter-rotation: carving across the hill, the upper body keeps facing
+    // down the fall line while the skis turn under it, more with more edge
+    // and speed (and only where there is a fall line to face).
+    normalAt(pos.x, pos.z);
+    const slope = Math.acos(Math.min(1, n.y));
+    let counter = 0;
+    if (onGround && !grind && crashed <= 0 && speed > 2) {
+      const fallH = Math.atan2(n.x, n.z) + (sw ? Math.PI : 0);
+      counter = THREE.MathUtils.clamp(wrap(fallH - yaw) * 0.55, -0.7, 0.7) * smooth(0.08, 0.45, Math.abs(edge)) * smooth(2, 8, speed) * smooth(0.05, 0.2, slope);
+    }
+    const twist = THREE.MathUtils.clamp(skidTwist + counter, -1.1, 1.1);
+    // Smoothed acceleration in the body's frame, for what flaps and swings.
+    if (dt > 0) {
+      tmp.copy(vel).sub(velPrev).divideScalar(dt);
+      if (tmp.lengthSq() > 900) tmp.setLength(30);
+      // Near a standstill the speed is clamped about by the brake and the
+      // frame-to-frame difference is noise: let the kit just hang.
+      tmp.multiplyScalar(smooth(1.5, 4, speed));
+      accel.lerp(tmp, Math.min(1, dt * 6));
+    }
+    velPrev.copy(vel);
+    // What the body feels (acceleration minus gravity), in the rider's frame.
+    // On the snow "down" is taken as into the snow: the rider stands square
+    // to the slope, so a plumb-vertical hang would push the jacket into the
+    // legs on a steep pitch.
+    const accLocal = tmp2.copy(accel);
+    if (onGround && !chair) accLocal.addScaledVector(n, G);
+    else accLocal.y += G;
+    accLocal.applyQuaternion(q1.copy(quat).invert());
     const plantPulse = (v) => Math.sin(Math.min(1, 1 - v) * Math.PI) * (v > 0 ? 1 : 0);
     const fallK = crashed > 0 && fall ? fallPose() : 0;
     model.pose({
@@ -1335,7 +1416,8 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
         : grind
           ? 0.35
           : onGround
-            ? 0.32 + 0.5 * load + 0.6 * absorb + 0.55 * check + THREE.MathUtils.clamp((gLoad - 1) * 0.35, -0.15, 0.4) + 0.15 * press
+            ? 0.32 + 0.5 * load + 0.6 * absorb + 0.55 * check + THREE.MathUtils.clamp((gLoad - 1) * 0.35, -0.15, 0.4) + 0.15 * press +
+              0.16 * smooth(0.12, 0.6, slope) + 0.08 * smooth(8, 25, speed)
             : air && air.t < 0.14
               ? 0.05
               : 0.3,
@@ -1357,6 +1439,11 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
       t: clock,
       press,
       fallen: fallK,
+      // Secondary motion: airflow over the body and how it's being thrown about.
+      flow: chair ? 0 : speed,
+      accX: chair ? 0 : accLocal.x,
+      accY: chair ? G : accLocal.y,
+      accZ: chair ? 0 : accLocal.z,
     });
     // Rotate about the centre of mass; on the snow the feet stay planted.
     const upNow = tmp.set(0, 1, 0).applyQuaternion(quat);
@@ -1413,9 +1500,9 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
       dirH.set(vel.x, 0, vel.z);
       if (dirH.lengthSq() < 0.5) dirH.set(Math.sin(yaw), 0, Math.cos(yaw));
       dirH.normalize();
-      const back = 5.2 + Math.min(3.5, speed * 0.1);
+      const back = CAMERA.BACK + Math.min(CAMERA.BACK_MAX, speed * CAMERA.BACK_SPEED);
       const want = tmp.copy(pos).addScaledVector(dirH, -back);
-      want.y = Math.max(pos.y, surfaceAt(want.x, want.z)) + 2.0 + Math.min(1.6, speed * 0.035);
+      want.y = Math.max(pos.y, surfaceAt(want.x, want.z)) + CAMERA.HEIGHT + Math.min(1.6, speed * 0.035);
       camPos.lerp(want, 1 - Math.exp(-dt * (onGround ? 5 : 2.5)));
       const floor = surfaceAt(camPos.x, camPos.z) + 1.0;
       if (camPos.y < floor) camPos.y = floor;
@@ -1423,9 +1510,20 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
       camLook.lerp(look, 1 - Math.exp(-dt * 8));
     }
     camera.position.copy(camPos);
-    if (shake > 0.01) camera.position.add(tmp.set((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake));
+    // Shake: smooth noise (summed sines at odd ratios), not per-frame jitter,
+    // plus a faint buzz at high speed.
+    const buzz = chair ? 0 : CAMERA.SPEED_BUZZ * smooth(15, 30, speed);
+    const amp = shake + buzz;
+    if (amp > 0.002) {
+      const w = clock * CAMERA.SHAKE_FREQ;
+      camera.position.add(tmp.set(
+        (Math.sin(w * 1.0) + 0.5 * Math.sin(w * 2.31 + 1.3)) * amp * 0.66,
+        (Math.sin(w * 1.17 + 2.1) + 0.5 * Math.sin(w * 2.73 + 0.4)) * amp * 0.66,
+        (Math.sin(w * 0.89 + 4.2) + 0.5 * Math.sin(w * 1.93 + 2.7)) * amp * 0.5,
+      ));
+    }
     camera.lookAt(camLook);
-    const fov = 58 + Math.min(16, speed * 0.4);
+    const fov = CAMERA.FOV_BASE + Math.min(CAMERA.FOV_MAX_KICK, speed * CAMERA.FOV_SPEED);
     if (Math.abs(camera.fov - fov) > 0.1) {
       camera.fov += (fov - camera.fov) * Math.min(1, dt * 3);
       camera.updateProjectionMatrix();
@@ -1471,6 +1569,9 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
     update,
     respawn,
     crash, // for testing from the console
+    landingKeep, // for testing: share of speed a touchdown keeps
+    obstacles: solid,
+    held: keys, // the held-action set, for scripted tests
     boardLift,
     get active() {
       return active;
@@ -1492,7 +1593,7 @@ export function createSki({ scene, camera, world, surfaceAt, treeNear, grindable
       return quat;
     },
     get state() {
-      return { onGround, crashed, air, grind, chair, score, yaw, nearLift, edge, lean, slip, gLoad, lastLanding };
+      return { onGround, crashed, air, grind, chair, score, yaw, nearLift, edge, lean, slip, gLoad, lastLanding, lastCrash, stats, pose: model.params, sway: model.sway };
     },
   };
 }

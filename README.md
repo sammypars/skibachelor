@@ -67,6 +67,40 @@ along the rail with low sliding friction. The skier (`src/skier-model.js`)
 is jointed so it crouches, absorbs landings, tucks, grabs and sits on the
 chair; `src/ski-fx.js` adds the snow spray and the ski tracks.
 
+More of the feel:
+
+- Landings keep speed in proportion to how well the skis meet the slope.
+  The speed into the snow drags on the speed along it, and past what the
+  knees can soak up a heavy hit costs more (`landingKeep` in
+  `src/ski-physics.js`). A slope-matched landing keeps about 98% of its
+  speed; a heavy flat one loses around a sixth.
+- Pop timing is forgiving. Let go of `Space` up to 0.1 s after rolling off
+  a lip and it still pops; let go up to 0.15 s before touchdown and you pop
+  straight off the landing.
+- Lift towers and buildings are solid. Hit one square at more than 6 m/s and
+  you go down; slower or glancing, you're pushed along its face. Race gate
+  poles and B-net posts are hinged: clipping one slaps you and costs a
+  little speed. These use the existing positions; nothing on the map moved.
+- Carving, the upper body faces down the fall line while the skis cross
+  under it. Knees bend deeper on steeper pitches, in compressions and at
+  speed. The jacket hem, a hood worn down and the backpack swing on
+  springs, streaming back with speed and settling when you stop.
+- The camera shake is smooth noise that decays, from landings and from
+  hitting things, with a faint buzz at high speed.
+
+The look: a soft bloom on the brightest highlights (`src/render/post.js`;
+on by default on desktop, off on touch devices, switchable under **Rider &
+controls → Controls → Glow on highlights**), wind-blown snowflakes round the
+camera and speed lines past about 40 mph (`src/render/weather.js`),
+close-up snow micro-relief in the lighting (`src/render/terrain.js`), and a
+faint rim light on the rider so it reads against bright snow
+(`src/render/rim.js`).
+
+Every number worth tuning is in `src/tuning.js`: `PHYSICS` (friction,
+edges, rotation, landings, pop timing, collisions), `CAMERA` (FOV kick,
+follow distance, shake), `FX` (particle counts, wind, speed lines) and
+`LIGHTING` (exposure, bloom, snow relief, rim light).
+
 ## How the map is built
 
 The mountain is the real one. The ground is real elevation data, and the

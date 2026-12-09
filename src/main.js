@@ -19,6 +19,9 @@ import { buildParks } from './render/parks.js';
 import { buildRaceCourse } from './render/race.js';
 import { buildPeople } from './render/people.js';
 import { along } from './world/path.js';
+import { createPost } from './render/post.js';
+import { createWeather } from './render/weather.js';
+import { LIGHTING } from './tuning.js';
 
 const M2FT = 3.28084;
 const $ = (s) => document.querySelector(s);
@@ -38,7 +41,7 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPrefere
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.95;
+renderer.toneMappingExposure = LIGHTING.EXPOSURE;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -256,6 +259,7 @@ const ski = createSki({
   grindables: parks.grindables,
   kickers: parks.jumps,
   lifts,
+  obstacles: { towers: lifts.towers, buildings: world.buildings, gates: race?.course?.poles || [] },
   hud: $('#ski-hud'),
   envMap,
 });
@@ -264,6 +268,8 @@ const ski = createSki({
 const riderPanel = createRiderPanel({
   onOpen: () => (ski.paused = true),
   onClose: () => (ski.paused = false),
+  // \`post\` is made further down; these only run once the page is up.
+  bloom: { get: () => post.enabled, set: (v) => (post.enabled = v) },
 });
 $('#rider-open').addEventListener('click', () => riderPanel.open());
 $('#ski-hud .ski-rider').addEventListener('click', () => riderPanel.open());
@@ -565,7 +571,11 @@ window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+  post.setSize(window.innerWidth, window.innerHeight);
 });
+// Bloom and the skier's weather (flakes, speed lines).
+const post = createPost(renderer, scene, camera);
+const weather = createWeather(scene);
 
 const clock = new THREE.Clock();
 let hudTimer = 0;
@@ -626,7 +636,8 @@ function frame() {
     updateHud();
   }
   if (forest.group.visible) forest.updateDetail(camera.position);
-  renderer.render(scene, camera);
+  weather.update(dt, camera, { active: ski.active && !ski.state.chair, speed: ski.active ? ski.velocity.length() : 0 });
+  post.render();
   requestAnimationFrame(frame);
 }
 
@@ -637,5 +648,5 @@ controls.update();
 loading.classList.add('done');
 setTimeout(() => loading.remove(), 700);
 console.info(`Mt. Bachelor: ${forest.count.toLocaleString()} trees, ${world.runs.length} runs, ${lifts.lifts.length} lifts, ${parks.parks.length} parks, ${people.count} skiers`);
-window.__mtb = { scene, camera, renderer, world, controls, drone, ski, lifts, parks, race, people, flyTo, VIEWS }; // handy for debugging in the console
+window.__mtb = { scene, camera, renderer, world, controls, drone, ski, lifts, parks, race, people, post, weather, flyTo, VIEWS }; // handy for debugging in the console
 frame();

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { fbm, smoothstep } from '../world/noise.js';
 import { EDGE_HEIGHT } from '../world/world.js';
 import { addSparkle } from './sparkle.js';
+import { LIGHTING } from '../tuning.js';
 import { GEO } from '../data/mountain.js';
 
 const TEX = 2048;
@@ -157,6 +158,8 @@ function addCanopyBlend(mat, canopyTex) {
     canopyNear: { value: 700 },
     canopyFar: { value: 2600 },
     detailMap: { value: snowDetailTexture() },
+    snowBump: { value: LIGHTING.SNOW_BUMP },
+    snowBumpRange: { value: LIGHTING.SNOW_BUMP_RANGE },
   };
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
@@ -169,7 +172,7 @@ function addCanopyBlend(mat, canopyTex) {
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
-        '#include <common>\nvarying float vViewDist;\nvarying vec2 vWorldXZ;\nuniform sampler2D detailMap;\nuniform sampler2D canopyMap;\nuniform vec3 canopyColor;\nuniform float canopyNear;\nuniform float canopyFar;',
+        '#include <common>\nvarying float vViewDist;\nvarying vec2 vWorldXZ;\nuniform sampler2D detailMap;\nuniform sampler2D canopyMap;\nuniform vec3 canopyColor;\nuniform float canopyNear;\nuniform float canopyFar;\nuniform float snowBump;\nuniform float snowBumpRange;\nfloat snowH(vec2 p, vec2 dx, vec2 dy) { return textureGrad(detailMap, p / 23.0, dx / 23.0, dy / 23.0).r * 0.6 + textureGrad(detailMap, p / 4.5, dx / 4.5, dy / 4.5).r * 0.4; }',
       )
       .replace(
         '#include <map_fragment>',
@@ -183,6 +186,28 @@ function addCanopyBlend(mat, canopyTex) {
         float near = 1.0 - smoothstep(150.0, 1100.0, vViewDist);
         float grain = texture2D(detailMap, vWorldXZ / 23.0).r * 0.6 + texture2D(detailMap, vWorldXZ / 4.5).r * 0.4;
         diffuseColor.rgb *= mix(1.0, 0.9 + 0.12 * grain, near);`,
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+        // Close-up snow micro-relief (wind ripples, lumps, grain) in the
+        // lighting, so a low sun rakes across it. Same noise as the grain.
+        {
+          // Derivatives taken outside the branch: inside it they'd be
+          // undefined (it depends on a per-pixel value), so the lookups
+          // use explicit gradients.
+          vec2 sdx = dFdx(vWorldXZ);
+          vec2 sdy = dFdy(vWorldXZ);
+          float bumpK = snowBump * (1.0 - smoothstep(snowBumpRange * 0.3, snowBumpRange, vViewDist)) * (1.0 - canopyAmt);
+          if (bumpK > 0.001) {
+            float e = 0.25;
+            float h0 = snowH(vWorldXZ, sdx, sdy);
+            vec2 gb = vec2(snowH(vWorldXZ + vec2(e, 0.0), sdx, sdy) - h0, snowH(vWorldXZ + vec2(0.0, e), sdx, sdy) - h0) / e;
+            vec3 bx = (viewMatrix * vec4(1.0, 0.0, 0.0, 0.0)).xyz;
+            vec3 bz = (viewMatrix * vec4(0.0, 0.0, 1.0, 0.0)).xyz;
+            normal = normalize(normal - (gb.x * bx + gb.y * bz) * bumpK * 0.35);
+          }
+        }`,
       );
   };
   mat.customProgramCacheKey = () => 'terrain-canopy';

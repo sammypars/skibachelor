@@ -38,7 +38,7 @@ const el = (tag, cls, html) => {
   return e;
 };
 
-export function createRiderPanel({ onOpen, onClose } = {}) {
+export function createRiderPanel({ onOpen, onClose, bloom = null } = {}) {
   const root = el('div', 'rider');
   root.hidden = true;
   root.setAttribute('role', 'dialog');
@@ -191,6 +191,28 @@ export function createRiderPanel({ onOpen, onClose } = {}) {
     }
   }
   root.querySelector('[data-reset="keys"]').addEventListener('click', resetKeys);
+  let syncBloom = () => {};
+  // Graphics: the bloom on bright highlights (off by default on phones).
+  if (bloom) {
+    const row = el('div', 'rider-row');
+    row.appendChild(el('label', null, 'Glow on highlights'));
+    const chips = el('div', 'rider-chips');
+    const sync = () => {
+      for (const b of chips.children) b.classList.toggle('on', (b.dataset.v === 'on') === bloom.get());
+    };
+    for (const [v, name] of [['on', 'On'], ['off', 'Off']]) {
+      const b = el('button', 'chip', name);
+      b.dataset.v = v;
+      b.addEventListener('click', () => {
+        bloom.set(v === 'on');
+        sync();
+      });
+      chips.appendChild(b);
+    }
+    row.appendChild(chips);
+    keysEl.parentElement.appendChild(row);
+    syncBloom = sync; // run each time the panel opens
+  }
   // Capture keys before the game sees them while the panel is open.
   window.addEventListener(
     'keydown',
@@ -293,6 +315,7 @@ export function createRiderPanel({ onOpen, onClose } = {}) {
     showTab(tab);
     if (!renderer) buildPreview();
     sync();
+    syncBloom();
     cancelAnimationFrame(raf);
     raf = requestAnimationFrame(frame);
     onOpen?.();

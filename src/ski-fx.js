@@ -2,8 +2,9 @@
 // skidding, landing) and the two grooves the skis leave in the snow.
 
 import * as THREE from 'three';
+import { FX } from './tuning.js';
 
-const MAX_PARTICLES = 700;
+const MAX_PARTICLES = FX.SPRAY_MAX;
 
 function softDot() {
   const c = document.createElement('canvas');
@@ -101,7 +102,7 @@ export function createSnowSpray(scene) {
 
 // Two grooves behind the skis: a ribbon per ski, laid every 0.35 m while
 // the skis are on the snow; a jump breaks the line.
-export function createSkiTracks(scene, maxPoints = 900) {
+export function createSkiTracks(scene, maxPoints = FX.TRACK_POINTS) {
   const W = 0.075;
   const pos = new Float32Array(maxPoints * 2 * 2 * 3); // 2 skis, 2 verts each
   const geo = new THREE.BufferGeometry();
